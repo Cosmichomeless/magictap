@@ -20,6 +20,8 @@ struct MultitouchAPI {
     let surfaceDimensions: @convention(c) (MTDevice, UnsafeMutablePointer<Int32>, UnsafeMutablePointer<Int32>) -> Int32
     let familyID: @convention(c) (MTDevice, UnsafeMutablePointer<Int32>) -> Int32
     let deviceID: @convention(c) (MTDevice, UnsafeMutablePointer<UInt64>) -> Int32
+    /// The device's IOKit service. Optional: only used to notice reconnections.
+    let service: (@convention(c) (MTDevice) -> UInt32)?
 
     static func load() -> MultitouchAPI? {
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
@@ -50,7 +52,8 @@ struct MultitouchAPI {
             isBuiltIn: isBuiltIn,
             surfaceDimensions: dims,
             familyID: family,
-            deviceID: deviceID
+            deviceID: deviceID,
+            service: symbol("MTDeviceGetService", as: (@convention(c) (MTDevice) -> UInt32).self)
         )
     }
 }

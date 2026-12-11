@@ -55,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let monitor = MouseMonitor(api: api, verbose: debug)
         self.monitor = monitor
+        monitor.onRestart = { [weak self] in self?.releaseDrag() }
         monitor.start { [weak self] touches, timestamp in
             self?.handleFrame(touches: touches, timestamp: timestamp)
         }

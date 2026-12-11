@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import IOKit
 import MagicTapCore
 
 /// Finds the Magic Mouse among the multitouch devices and streams its frames.
@@ -14,11 +15,19 @@ final class MouseMonitor {
     private let verbose: Bool
     private var deviceList: CFArray?
     private var active: [MTDevice] = []
-    /// Stable hardware IDs of the active mice. Device pointers are NOT stable:
+    /// Connection IDs of the active mice. Device pointers are NOT stable:
     /// MTDeviceCreateList returns fresh objects on every call, so comparing
     /// them would restart the mouse on every rescan.
     private var signature: [UInt64] = []
     private var rescanTimer: Timer?
+
+    /// Called whenever the listened devices are replaced: a touch that was in
+    /// progress will never be finished, so its state must be dropped.
+    var onRestart: (() -> Void)?
+
+    /// After waking, the mouse takes a few seconds to come back over Bluetooth,
+    /// so one restart right away is not enough.
+    private static let wakeRetries: [TimeInterval] = [0, 2, 6, 12]
 
     init(api: MultitouchAPI, verbose: Bool = false) {
         self.api = api
@@ -32,14 +41,39 @@ final class MouseMonitor {
         rescanTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.rescan(force: false)
         }
-        NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in self?.rescan(force: true) }
+        // Closing and reopening the lid, display sleep and unlocking.
+        for name in [
+            NSWorkspace.didWakeNotification,
+            NSWorkspace.screensDidWakeNotification,
+            NSWorkspace.sessionDidBecomeActiveNotification,
+        ] {
+            wakeObservers.append(NSWorkspace.shared.notificationCenter.addObserver(
+                forName: name, object: nil, queue: .main
+            ) { [weak self] _ in self?.restartAfterWake() })
+        }
+    }
+
+    private var wakeObservers: [NSObjectProtocol] = []
+    private var pendingRetries: [DispatchWorkItem] = []
+
+    /// Several of the notifications arrive together, so each one replaces the
+    /// retries scheduled by the previous one.
+    private func restartAfterWake() {
+        pendingRetries.forEach { $0.cancel() }
+        pendingRetries = Self.wakeRetries.map { delay in
+            let retry = DispatchWorkItem { [weak self] in self?.rescan(force: true) }
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
+            return retry
+        }
     }
 
     func stop() {
         rescanTimer?.invalidate()
         rescanTimer = nil
+        pendingRetries.forEach { $0.cancel() }
+        pendingRetries = []
+        wakeObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        wakeObservers = []
         stopDevices()
         Self.frameHandler = nil
     }
@@ -51,10 +85,11 @@ final class MouseMonitor {
         guard let list = api.createList()?.takeRetainedValue() else { return }
         let devices = (list as [AnyObject]).map { Unmanaged.passUnretained($0).toOpaque() }
         let mice = devices.filter(isMagicMouse)
-        let newSignature = mice.map(hardwareID).sorted()
+        let newSignature = mice.map(connectionID).sorted()
         guard force || newSignature != signature else { return }
 
         stopDevices()
+        onRestart?()
         deviceList = list // keep the device objects alive while in use
         signature = newSignature
         active = mice
@@ -75,8 +110,15 @@ final class MouseMonitor {
         deviceList = nil
     }
 
-    private func hardwareID(_ device: MTDevice) -> UInt64 {
+    /// The IORegistry entry ID changes every time the mouse reconnects. The
+    /// hardware ID does not, so with it a reconnection between two rescans went
+    /// unnoticed and the app kept listening to the dead connection.
+    private func connectionID(_ device: MTDevice) -> UInt64 {
         var id: UInt64 = 0
+        if let service = api.service,
+           IORegistryEntryGetRegistryEntryID(service(device), &id) == KERN_SUCCESS {
+            return id
+        }
         _ = api.deviceID(device, &id)
         return id
     }
